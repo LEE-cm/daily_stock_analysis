@@ -30,6 +30,7 @@ from src.llm.usage import (
     normalize_litellm_usage,
     should_persist_usage_telemetry,
 )
+from src.services.screening.config import get_screening_env
 from src.services.screening.models import Pick
 from src.services.screening.normalize import (
     bounded_float as _bounded_float,
@@ -180,11 +181,17 @@ def _resolve_candidate_credentials(
         elif cand_origin_raw is not None and cand_origin_raw == primary_origin:
             return primary_api_key, primary_base_url, primary_provider, primary_origin
 
-    cand_base_url = _resolve_llm_base_url(candidate_model, allow_generic_override=False)
+    active_env = get_screening_env()
+    cand_base_url = _resolve_llm_base_url(
+        candidate_model,
+        allow_generic_override=False,
+        env=active_env,
+    )
     cand_api_key = _resolve_llm_api_key(
         candidate_model,
         allow_generic_override=False,
         base_url=cand_base_url,
+        env=active_env,
     )
     cand_key_provider, cand_key_origin = _resolve_screening_model_target(
         candidate_model,
@@ -389,7 +396,7 @@ def _render_ranking_prompt(hints: str, context: str, candidates_text: str) -> st
       "code": "股票代码",
       "llm_score": 0-100,
       "confidence": 0-1,
-      "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并尽量统一，如 券商、银行、医药、AI算力",
+      "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并保持同一轮内命名一致；缺失时可留空或按业务客观归类",
       "theme": "主要交易逻辑或主题",
       "thesis": "该候选入选的核心投资假设",
       "reason": "一句话排序理由",
@@ -592,10 +599,12 @@ def _format_dsa_context_for_prompt(p: Pick) -> str:
     fundamentals = context.get("fundamentals") if isinstance(context.get("fundamentals"), dict) else {}
     coverage = fundamentals.get("coverage") if isinstance(fundamentals.get("coverage"), dict) else {}
     if coverage:
+        from src.services.screening.dsa_provider import is_fundamental_block_covered
+
         available = [
             str(key)
             for key, value in coverage.items()
-            if str(value).lower() in {"available", "partial"}
+            if is_fundamental_block_covered(fundamentals, str(key), value)
         ]
         if available:
             parts.append(f"fundamental_coverage={','.join(available[:5])}")
@@ -956,11 +965,15 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
         logger.warning("LLM ranking JSON has no ranked list")
         return RankingParseResult(candidates, 0.0, errors)
 
+    from src.services.screening.normalize import canonical_ticker_match_key
+
     # Parse into detached picks so partial/low-coverage results never mutate the
     # caller's candidate list before coverage validation passes.
     working_candidates = [copy.deepcopy(pick) for pick in candidates]
     code_to_pick = {
-        _normalize_code(p.code): p for p in working_candidates if _normalize_code(p.code)
+        canonical_ticker_match_key(p.code): p
+        for p in working_candidates
+        if canonical_ticker_match_key(p.code)
     }
 
     ranked = []
@@ -970,13 +983,17 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
         if not isinstance(item, dict):
             errors.append("non_object_item")
             continue
-        code = _normalize_code(item.get("code", ""))
-        if code in seen_codes:
-            errors.append(f"duplicate_code:{code}")
+        raw_code = _normalize_code(item.get("code", ""))
+        match_key = canonical_ticker_match_key(raw_code)
+        if not match_key:
+            errors.append("missing_code")
             continue
-        seen_codes.add(code)
-        if code in code_to_pick:
-            pick = code_to_pick.pop(code)
+        if match_key in seen_codes:
+            errors.append(f"duplicate_code:{raw_code or match_key}")
+            continue
+        seen_codes.add(match_key)
+        if match_key in code_to_pick:
+            pick = code_to_pick.pop(match_key)
             pick.ranking_reason = _safe_str(item.get("reason"), max_len=180)
             pick.risk_summary = _safe_str(item.get("risk"), max_len=180)
             pick.llm_score = _bounded_float(item.get("llm_score"), low=0, high=100)
@@ -1001,8 +1018,8 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
                 pick.llm_tags = _dedupe([*pick.llm_tags, f"style_fit:{pick.llm_style_fit}"])
             ranked.append(pick)
             matched += 1
-        elif code:
-            errors.append(f"unknown_code:{code}")
+        elif raw_code or match_key:
+            errors.append(f"unknown_code:{raw_code or match_key}")
 
     # Append any candidates not mentioned by LLM
     ranked.extend(code_to_pick.values())
@@ -1173,6 +1190,7 @@ def _call_litellm_router(
         raw_model_list = data.get("model_list")
         if not isinstance(raw_model_list, list) or not raw_model_list:
             return None
+        active_env = get_screening_env()
         requested_aliases = {str(m).strip() for m in model_chain if str(m).strip()}
         for raw_entry in raw_model_list:
             if not isinstance(raw_entry, dict):
@@ -1189,12 +1207,15 @@ def _call_litellm_router(
             if requested_aliases and entry_alias not in requested_aliases:
                 continue
             for endpoint_key in ("base_url", "api_base"):
-                missing_var = find_unresolved_env_var(raw_params.get(endpoint_key))
+                missing_var = find_unresolved_env_var(
+                    raw_params.get(endpoint_key),
+                    env=active_env,
+                )
                 if missing_var is not None:
                     raise ValueError(
                         f"Screening YAML deployment {endpoint_key} environment variable '{missing_var}' is not set"
                     )
-        model_list = normalize_model_list_entries(raw_model_list)
+        model_list = normalize_model_list_entries(raw_model_list, env=active_env)
         if not model_list:
             return None
         router_factory = getattr(litellm, "Router", None) if litellm is not None else None
